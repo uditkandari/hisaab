@@ -10,10 +10,12 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod handlers;
+pub mod metrics;
 pub mod s3;
 
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue, Method, header};
+use axum::middleware;
 use axum::routing::{delete, get, post, put};
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -44,6 +46,11 @@ pub fn build_router(state: AppState) -> Router {
             HeaderName::from_static("idempotency-key"),
         ])
         .expose_headers([header::ETAG, HeaderName::from_static("x-cache")]);
+
+    let metrics = state.metrics.clone();
+    let metrics_route = Router::new()
+        .route("/metrics", get(metrics::metrics_handler))
+        .with_state(metrics.clone());
 
     Router::new()
         .route("/healthz", get(handlers::health::healthz))
@@ -90,8 +97,13 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::receipts::presign_receipt_upload),
         )
         .route("/v1/sync/delta", get(handlers::sync::sync_delta))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            metrics::red_metrics_middleware,
+        ))
         .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+        .merge(metrics_route)
 }

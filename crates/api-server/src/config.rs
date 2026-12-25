@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::auth::JwtVerifier;
 use crate::cache::Singleflight;
+use crate::metrics::MetricsRegistry;
 
 /// Strictly dev-only JWT signer enabled exclusively when `DEV_AUTH_ENABLED=true`.
 #[derive(Clone)]
@@ -63,6 +64,7 @@ pub struct AppState {
     pub valkey: Option<ConnectionManager>,
     pub singleflight: Arc<Singleflight<Uuid, (i64, String)>>,
     pub dev_signer: Option<Arc<DevJwtSigner>>,
+    pub metrics: MetricsRegistry,
 }
 
 impl AppState {
@@ -74,6 +76,7 @@ impl AppState {
             valkey: None,
             singleflight: Arc::new(Singleflight::new()),
             dev_signer: None,
+            metrics: MetricsRegistry::new(),
         }
     }
 

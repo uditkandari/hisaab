@@ -386,7 +386,7 @@ async fn bola_rls_auth_idempotency_and_occ_invariants() -> TestResult {
     let gid = create_group_with_members(&h, alice, &alice_jwt, &[bob]).await?;
 
     let outcome: TestResult = async {
-        // 0. Health probes
+        // 0. Health probes, Prometheus /metrics RED histograms, and fail-closed /v1/dev/session
         let (st, _, _) = h
             .send_json(Method::GET, "/healthz", None, None, None, None)
             .await?;
@@ -395,6 +395,36 @@ async fn bola_rls_auth_idempotency_and_occ_invariants() -> TestResult {
             .send_json(Method::GET, "/readyz", None, None, None, None)
             .await?;
         assert_eq!(st, StatusCode::OK);
+        let metrics_resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/metrics")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_body = String::from_utf8(
+            to_bytes(metrics_resp.into_body(), 1024 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(metrics_body.contains("http_requests_total"));
+        assert!(metrics_body.contains("http_request_duration_seconds_bucket"));
+        assert!(metrics_body.contains("http_request_duration_seconds_sum"));
+        let (st_dev, _, _) = h
+            .send_json(
+                Method::POST,
+                "/v1/dev/session",
+                None,
+                None,
+                None,
+                Some(json!({ "email": "attacker@evil.test", "display_name": "Evil" })),
+            )
+            .await?;
+        assert_eq!(st_dev, StatusCode::NOT_FOUND, "dev auth must be fail-closed");
 
         // 1. Invalid / missing / expired JWT -> 401
         let (st, _, _) = h
