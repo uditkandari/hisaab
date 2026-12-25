@@ -4,3 +4,8 @@
 .DS_Store
 Thumbs.db
 *.swp
+
+# Web & WASM generated artifacts
+/web/node_modules/
+/web/dist/
+/crates/ledger-wasm/pkg/

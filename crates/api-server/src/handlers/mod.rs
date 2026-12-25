@@ -1,3 +1,4 @@
+pub mod dev_auth;
 pub mod expenses;
 pub mod groups;
 pub mod health;

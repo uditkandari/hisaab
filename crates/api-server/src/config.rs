@@ -2,12 +2,21 @@
 
 use std::sync::Arc;
 
+use jsonwebtoken::EncodingKey;
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::auth::JwtVerifier;
 use crate::cache::Singleflight;
+
+/// Strictly dev-only JWT signer enabled exclusively when `DEV_AUTH_ENABLED=true`.
+#[derive(Clone)]
+pub struct DevJwtSigner {
+    pub encoding_key: EncodingKey,
+    pub issuer: String,
+    pub audience: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct S3Config {
@@ -53,6 +62,7 @@ pub struct AppState {
     pub s3: Arc<S3Config>,
     pub valkey: Option<ConnectionManager>,
     pub singleflight: Arc<Singleflight<Uuid, (i64, String)>>,
+    pub dev_signer: Option<Arc<DevJwtSigner>>,
 }
 
 impl AppState {
@@ -63,11 +73,17 @@ impl AppState {
             s3: Arc::new(s3),
             valkey: None,
             singleflight: Arc::new(Singleflight::new()),
+            dev_signer: None,
         }
     }
 
     pub fn with_valkey(mut self, valkey: ConnectionManager) -> Self {
         self.valkey = Some(valkey);
+        self
+    }
+
+    pub fn with_dev_signer(mut self, dev_signer: DevJwtSigner) -> Self {
+        self.dev_signer = Some(Arc::new(dev_signer));
         self
     }
 }

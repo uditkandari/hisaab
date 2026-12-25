@@ -7,9 +7,13 @@ use std::net::SocketAddr;
 
 use api_server::auth::JwtVerifier;
 use api_server::build_router;
-use api_server::config::{AppState, S3Config};
+use api_server::config::{AppState, DevJwtSigner, S3Config};
+use ed25519_dalek::SigningKey;
+use ed25519_dalek::pkcs8::EncodePrivateKey;
+use jsonwebtoken::EncodingKey;
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -30,18 +34,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let issuer = std::env::var("OIDC_ISSUER_URL")
         .unwrap_or_else(|_| "http://localhost:8080/realms/hisaab".to_owned());
     let audience = std::env::var("OIDC_AUDIENCE").unwrap_or_else(|_| "hisaab-api".to_owned());
+    let dev_auth_enabled = matches!(
+        std::env::var("DEV_AUTH_ENABLED").ok().as_deref(),
+        Some("true") | Some("1")
+    );
 
-    let jwt_verifier = if let Ok(pem) = std::env::var("JWT_ED25519_PUBLIC_KEY_PEM") {
-        JwtVerifier::from_ed_pem(pem.as_bytes(), &issuer, &audience)
-            .map_err(|e| format!("failed to load EdDSA public key: {}", e.title))?
+    let (jwt_verifier, dev_signer) = if let Ok(pem) = std::env::var("JWT_ED25519_PUBLIC_KEY_PEM") {
+        let v = JwtVerifier::from_ed_pem(pem.as_bytes(), &issuer, &audience)
+            .map_err(|e| format!("failed to load EdDSA public key: {}", e.title))?;
+        (v, None)
     } else if let Ok(pem) = std::env::var("JWT_RSA_PUBLIC_KEY_PEM") {
-        JwtVerifier::from_rsa_pem(pem.as_bytes(), &issuer, &audience)
-            .map_err(|e| format!("failed to load RS256 public key: {}", e.title))?
+        let v = JwtVerifier::from_rsa_pem(pem.as_bytes(), &issuer, &audience)
+            .map_err(|e| format!("failed to load RS256 public key: {}", e.title))?;
+        (v, None)
+    } else if dev_auth_enabled {
+        // Dev-only ephemeral Ed25519 keypair: JWT verification & PG RLS remain fully enforced!
+        let mut key_bytes = [0u8; 32];
+        key_bytes[..16].copy_from_slice(&Uuid::now_v7().into_bytes());
+        key_bytes[16..].copy_from_slice(&Uuid::now_v7().into_bytes());
+        let signing_key = SigningKey::from_bytes(&key_bytes);
+        let pkcs8_der = signing_key.to_pkcs8_der()?;
+        let pub_bytes = signing_key.verifying_key().to_bytes();
+        let verifier = JwtVerifier::from_ed_der(&pub_bytes, &issuer, &audience)
+            .map_err(|e| format!("failed to build dev JWT verifier: {}", e.title))?;
+        let signer = DevJwtSigner {
+            encoding_key: EncodingKey::from_ed_der(pkcs8_der.as_bytes()),
+            issuer: issuer.clone(),
+            audience: audience.clone(),
+        };
+        tracing::warn!(
+            "DEV_AUTH_ENABLED=true: POST /v1/dev/session active with ephemeral EdDSA keypair"
+        );
+        (verifier, Some(signer))
     } else {
         return Err("Set JWT_ED25519_PUBLIC_KEY_PEM or JWT_RSA_PUBLIC_KEY_PEM".into());
     };
 
     let mut state = AppState::new(pool, jwt_verifier, S3Config::from_env());
+    if let Some(signer) = dev_signer {
+        state = state.with_dev_signer(signer);
+    }
     if let Ok(valkey_url) = std::env::var("VALKEY_URL")
         && !valkey_url.trim().is_empty()
     {

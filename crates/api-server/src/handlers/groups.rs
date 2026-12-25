@@ -48,6 +48,79 @@ pub struct GroupResp {
     pub ledger_version: i64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct GroupMemberSummaryDto {
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub is_ghost: bool,
+    pub role: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GroupSummaryDto {
+    pub group_id: Uuid,
+    pub name: String,
+    pub default_ccy: String,
+    pub simplify_debts: bool,
+    pub ledger_version: i64,
+    pub members: Vec<GroupMemberSummaryDto>,
+}
+
+/// Lists all active groups the authenticated user belongs to, along with active members.
+pub async fn list_groups(
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+) -> Result<(StatusCode, Json<Vec<GroupSummaryDto>>), ApiError> {
+    let mut tx = begin_rls_tx(&state.pool, auth.user_id).await?;
+    let group_rows: Vec<(Uuid, String, String, bool, i64)> = sqlx::query_as(
+        "SELECT g.id, g.name, g.default_ccy, g.simplify_debts, g.ledger_version
+         FROM groups g
+         JOIN group_members gm ON gm.group_id = g.id
+         WHERE gm.user_id = $1 AND gm.left_at IS NULL AND g.archived_at IS NULL
+         ORDER BY g.created_at DESC, g.id DESC",
+    )
+    .bind(auth.user_id.0)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut result = Vec::with_capacity(group_rows.len());
+    for (group_id, name, default_ccy, simplify_debts, ledger_version) in group_rows {
+        let member_rows: Vec<(Uuid, String, Option<String>, bool, String)> = sqlx::query_as(
+            "SELECT u.id, u.display_name, u.email::TEXT, u.is_ghost, gm.role
+             FROM group_members gm
+             JOIN users u ON u.id = gm.user_id
+             WHERE gm.group_id = $1 AND gm.left_at IS NULL
+             ORDER BY u.id ASC",
+        )
+        .bind(group_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let members = member_rows
+            .into_iter()
+            .map(
+                |(user_id, display_name, email, is_ghost, role)| GroupMemberSummaryDto {
+                    user_id,
+                    display_name,
+                    email,
+                    is_ghost,
+                    role,
+                },
+            )
+            .collect();
+        result.push(GroupSummaryDto {
+            group_id,
+            name,
+            default_ccy,
+            simplify_debts,
+            ledger_version,
+            members,
+        });
+    }
+    tx.rollback().await?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
 pub async fn create_group(
     State(state): State<AppState>,
     auth: AuthenticatedUser,

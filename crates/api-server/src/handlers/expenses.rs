@@ -238,6 +238,118 @@ fn build_allocations(
         .collect()
 }
 
+#[derive(Debug, Serialize)]
+pub struct ExpensePostingDto {
+    pub user_id: Uuid,
+    pub net_minor: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExpenseListItemDto {
+    pub expense_id: Uuid,
+    pub group_id: Option<Uuid>,
+    pub description: String,
+    pub total_minor: i64,
+    pub currency_code: String,
+    pub minor_exponent: i16,
+    pub split_type: String,
+    pub version: i32,
+    pub created_by: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub incurred_at: OffsetDateTime,
+    pub postings: Vec<ExpensePostingDto>,
+}
+
+type ExpenseListRow = (
+    Uuid,
+    Option<Uuid>,
+    String,
+    i64,
+    String,
+    i16,
+    String,
+    i32,
+    Uuid,
+    OffsetDateTime,
+);
+
+/// Lists active (`deleted_at IS NULL`) expenses for a group with dual-layer membership + RLS checks.
+pub async fn list_group_expenses(
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+    Path(group_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<Vec<ExpenseListItemDto>>), ApiError> {
+    let mut tx = begin_rls_tx(&state.pool, auth.user_id).await?;
+    verify_active_group_member(&mut tx, group_id, auth.user_id).await?;
+
+    let rows: Vec<ExpenseListRow> = sqlx::query_as(
+        "SELECT id, group_id, description, total_minor, currency_code, minor_exponent,
+                split_type, version, created_by, incurred_at
+         FROM expenses
+         WHERE group_id = $1 AND deleted_at IS NULL
+         ORDER BY incurred_at DESC, id DESC",
+    )
+    .bind(group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for (
+        expense_id,
+        gid,
+        description,
+        total_minor,
+        currency_code,
+        minor_exponent,
+        split_type,
+        version,
+        created_by,
+        incurred_at,
+    ) in rows
+    {
+        let latest_tx: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM ledger_transactions
+             WHERE expense_id = $1 AND tx_type IN ('EXPENSE_CREATE', 'EXPENSE_REVISION', 'SETTLEMENT')
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(expense_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let postings = if let Some(tx_id) = latest_tx {
+            let entry_rows: Vec<(Uuid, i64)> = sqlx::query_as(
+                "SELECT user_id, amount_minor FROM ledger_entries WHERE tx_id = $1 ORDER BY user_id ASC",
+            )
+            .bind(tx_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            entry_rows
+                .into_iter()
+                .map(|(user_id, net_minor)| ExpensePostingDto { user_id, net_minor })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        items.push(ExpenseListItemDto {
+            expense_id,
+            group_id: gid,
+            description,
+            total_minor,
+            currency_code,
+            minor_exponent,
+            split_type,
+            version,
+            created_by,
+            incurred_at,
+            postings,
+        });
+    }
+    tx.rollback().await?;
+    Ok((StatusCode::OK, Json(items)))
+}
+
 pub async fn create_expense(
     State(state): State<AppState>,
     auth: AuthenticatedUser,

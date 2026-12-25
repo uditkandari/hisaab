@@ -1234,6 +1234,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ledger-wasm"
+version = "0.1.0"
+dependencies = [
+ "ledger-core",
+ "serde",
+ "serde_json",
+ "uuid",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
