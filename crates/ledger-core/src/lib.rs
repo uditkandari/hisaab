@@ -5,3 +5,14 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic, clippy::unwrap_used, clippy::expect_used)]
+
+pub mod ledger;
+pub mod simplify;
+
+pub use ledger::{
+    CurrencyCode, LedgerError, LedgerPosting, UserId, ValidatedLedgerTx,
+    allocate_hamilton_weighted, build_expense_tx,
+};
+pub use simplify::{
+    EXACT_DP_THRESHOLD, SimplificationResult, SolverAlgorithm, Transfer, simplify_debts,
+};
