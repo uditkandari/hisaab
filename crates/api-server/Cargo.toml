@@ -13,6 +13,7 @@ hex = "0.4"
 hmac = "0.13"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 ledger-core = { path = "../ledger-core", version = "0.1.0" }
+redis = { version = "1", default-features = false, features = ["aio", "connection-manager", "script", "tokio-comp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::{AuthenticatedUser, IdempotencyKeyHeader, sha256_bytes};
+use crate::cache::{
+    DEFAULT_CACHE_TTL_SECS, FlightRole, cas_set_cached_balances, get_cached_balances,
+};
 use crate::config::AppState;
 use crate::db::{
     begin_rls_tx, check_idempotency, format_currency_code, parse_currency_code, save_idempotency,
@@ -364,27 +367,100 @@ pub async fn get_group_balances(
     Path(group_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let mut tx = begin_rls_tx(&state.pool, auth.user_id).await?;
-    verify_active_group_member(&mut tx, group_id, auth.user_id).await?;
+    // 1. Mandatory BOLA authorization BEFORE touching cache or balance rows.
+    let mut auth_tx = begin_rls_tx(&state.pool, auth.user_id).await?;
+    verify_active_group_member(&mut auth_tx, group_id, auth.user_id).await?;
+    auth_tx.rollback().await?;
 
-    let ledger_version: i64 = sqlx::query_scalar("SELECT ledger_version FROM groups WHERE id = $1")
-        .bind(group_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    // 2. Valkey cache-aside read (sub-15ms hot path).
+    if let Some(mut valkey) = state.valkey.clone()
+        && let Ok(Some(cached_json)) = get_cached_balances(&mut valkey, group_id).await
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cached_json)
+        && let Some(cached_ver) = parsed.get("ledger_version").and_then(|v| v.as_i64())
+    {
+        let etag = format!("\"v{cached_ver}\"");
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert("x-cache", header::HeaderValue::from_static("HIT"));
+        if let Ok(val) = header::HeaderValue::from_str(&etag) {
+            resp_headers.insert(header::ETAG, val);
+        }
+        if let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            && (inm.trim() == etag || inm.trim() == "*")
+        {
+            return Ok((StatusCode::NOT_MODIFIED, resp_headers).into_response());
+        }
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        return Ok((StatusCode::OK, resp_headers, cached_json).into_response());
+    }
+
+    // 3. Cache miss -> Singleflight coalescing (at most 1 DB computation per group per pod).
+    let pool = state.pool.clone();
+    let actor = auth.user_id;
+    let valkey_opt = state.valkey.clone();
+    let ((ledger_version, payload_json), role) = state
+        .singleflight
+        .execute(group_id, move || async move {
+            let resp = load_group_balances_from_db(&pool, actor, group_id)
+                .await
+                .map_err(|e| e.title.to_owned())?;
+            let json = serde_json::to_string(&resp)
+                .map_err(|_| "Failed to serialize balances".to_owned())?;
+            if let Some(mut valkey) = valkey_opt {
+                let _ = cas_set_cached_balances(
+                    &mut valkey,
+                    group_id,
+                    resp.ledger_version,
+                    &json,
+                    DEFAULT_CACHE_TTL_SECS,
+                )
+                .await;
+            }
+            Ok((resp.ledger_version, json))
+        })
+        .await
+        .map_err(|_| ApiError::internal("Failed to load group balances"))?;
 
     let etag = format!("\"v{ledger_version}\"");
+    let cache_hdr = match role {
+        FlightRole::Leader => "MISS",
+        FlightRole::Follower => "SINGLEFLIGHT",
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert("x-cache", header::HeaderValue::from_static(cache_hdr));
+    if let Ok(val) = header::HeaderValue::from_str(&etag) {
+        resp_headers.insert(header::ETAG, val);
+    }
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         && (inm.trim() == etag || inm.trim() == "*")
     {
-        tx.rollback().await?;
-        let mut resp_headers = HeaderMap::new();
-        if let Ok(val) = header::HeaderValue::from_str(&etag) {
-            resp_headers.insert(header::ETAG, val);
-        }
         return Ok((StatusCode::NOT_MODIFIED, resp_headers).into_response());
     }
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    Ok((StatusCode::OK, resp_headers, payload_json).into_response())
+}
+
+async fn load_group_balances_from_db(
+    pool: &sqlx::PgPool,
+    actor: UserId,
+    group_id: Uuid,
+) -> Result<GroupBalancesResp, ApiError> {
+    let mut tx = begin_rls_tx(pool, actor).await?;
+    verify_active_group_member(&mut tx, group_id, actor).await?;
+
+    let ledger_version: i64 = sqlx::query_scalar("SELECT ledger_version FROM groups WHERE id = $1")
+        .bind(group_id)
+        .fetch_one(&mut *tx)
+        .await?;
 
     let pairwise_rows: Vec<(Uuid, Uuid, String, i64)> = sqlx::query_as(
         "SELECT user_a, user_b, currency_code, net_minor
@@ -446,14 +522,9 @@ pub async fn get_group_balances(
         });
     }
 
-    let resp = GroupBalancesResp {
+    Ok(GroupBalancesResp {
         group_id,
         ledger_version,
         currencies,
-    };
-    let mut resp_headers = HeaderMap::new();
-    if let Ok(val) = header::HeaderValue::from_str(&etag) {
-        resp_headers.insert(header::ETAG, val);
-    }
-    Ok((StatusCode::OK, resp_headers, Json(resp)).into_response())
+    })
 }

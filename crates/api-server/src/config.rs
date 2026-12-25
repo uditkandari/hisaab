@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
+use redis::aio::ConnectionManager;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::auth::JwtVerifier;
+use crate::cache::Singleflight;
 
 #[derive(Debug, Clone)]
 pub struct S3Config {
@@ -48,6 +51,8 @@ pub struct AppState {
     pub pool: PgPool,
     pub jwt_verifier: Arc<JwtVerifier>,
     pub s3: Arc<S3Config>,
+    pub valkey: Option<ConnectionManager>,
+    pub singleflight: Arc<Singleflight<Uuid, (i64, String)>>,
 }
 
 impl AppState {
@@ -56,6 +61,13 @@ impl AppState {
             pool,
             jwt_verifier: Arc::new(jwt_verifier),
             s3: Arc::new(s3),
+            valkey: None,
+            singleflight: Arc::new(Singleflight::new()),
         }
+    }
+
+    pub fn with_valkey(mut self, valkey: ConnectionManager) -> Self {
+        self.valkey = Some(valkey);
+        self
     }
 }

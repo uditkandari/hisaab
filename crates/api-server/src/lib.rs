@@ -5,6 +5,7 @@
 #![deny(clippy::float_arithmetic, clippy::unwrap_used, clippy::expect_used)]
 
 pub mod auth;
+pub mod cache;
 pub mod config;
 pub mod db;
 pub mod error;

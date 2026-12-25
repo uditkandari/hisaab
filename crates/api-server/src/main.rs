@@ -41,7 +41,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("Set JWT_ED25519_PUBLIC_KEY_PEM or JWT_RSA_PUBLIC_KEY_PEM".into());
     };
 
-    let state = AppState::new(pool, jwt_verifier, S3Config::from_env());
+    let mut state = AppState::new(pool, jwt_verifier, S3Config::from_env());
+    if let Ok(valkey_url) = std::env::var("VALKEY_URL")
+        && !valkey_url.trim().is_empty()
+    {
+        let client = redis::Client::open(valkey_url)?;
+        let manager = redis::aio::ConnectionManager::new(client).await?;
+        state = state.with_valkey(manager);
+        tracing::info!("connected to valkey cache");
+    }
     let router = build_router(state);
 
     let bind_addr: SocketAddr = std::env::var("API_BIND_ADDR")
